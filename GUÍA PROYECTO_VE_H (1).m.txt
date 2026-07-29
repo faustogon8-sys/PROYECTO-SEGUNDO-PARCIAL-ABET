@@ -1,0 +1,335 @@
+%% PROYECTO HV: VEHICULOS ELECTRICO/HIBRIDO
+% Analisis energetico y termico de una bateria de alta tension.
+%
+% Convencion de signos:
+%   I > 0  : descarga / traccion
+%   I < 0  : carga / frenado regenerativo
+% intervenciones fisicas en sistemas reales de alta tension.
+
+clear; clc; close all;
+
+%% 1. PARAMETROS DEL SISTEMA
+dt = 1;                      % Paso de simulacion [s]
+t = (0:dt:480)';            % Tiempo total [s]
+
+Vnom = 697;                  % Tension nominal del paquete [V]
+Vmin_oc = 600;               % OCV aproximada con SOC = 0 [V]
+Vmax_oc = 800;               % OCV aproximada con SOC = 1 [V]
+Q_Ah = 111;                  % Capacidad nominal [Ah]
+Rint = 0.040;                 % Resistencia interna equivalente [ohm]
+SOC0 = 0.90;                 % SOC inicial [0 a 1]
+
+eta_inversor = 0.98;         % Eficiencia fija del inversor
+eta_motor = 0.95;            % Eficiencia fija del motor
+
+Tamb = 25;                   % Temperatura ambiente [degC]
+Cterm = 180000;              % Capacidad termica equivalente [J/degC]
+h = 120;                      % Coeficiente de enfriamiento [W/degC]
+
+% Limites educativos para validar el ciclo
+I_lim = 350;                 % Corriente maxima absoluta [A]
+V_lim_inf = 500;             % Tension minima [V]
+V_lim_sup = 820;             % Tension maxima [V]
+T_lim = 55;                  % Temperatura maxima [degC]
+SOC_lim = 0.10;              % SOC minimo [0 a 1]
+
+%% 2. CICLO DE OPERACION SIMULADO
+% Cada equipo puede modificar amplitudes o duraciones, pero debe mantener
+% al menos cinco condiciones: auxiliares, crucero, aceleracion, plena carga
+% y frenado regenerativo.
+
+I_real = zeros(size(t));
+Modo = strings(size(t));
+
+idx = t < 60;
+I_real(idx) = 10;
+Modo(idx) = "Auxiliares";
+
+idx = t >= 60 & t < 180;
+I_real(idx) = 45 + 5*sin(2*pi*(t(idx)-60)/60);
+Modo(idx) = "Crucero";
+
+idx = t >= 180 & t < 240;
+I_real(idx) = 80 + 70*(t(idx)-180)/60;
+Modo(idx) = "Aceleracion";
+
+idx = t >= 240 & t < 300;
+I_real(idx) = 190 + 10*sin(2*pi*(t(idx)-240)/30);
+Modo(idx) = "Plena carga";
+
+idx = t >= 300 & t < 360;
+I_real(idx) = -80 - 15*sin(2*pi*(t(idx)-300)/30);
+Modo(idx) = "Regeneracion";
+
+idx = t >= 360;
+I_real(idx) = 55 + 5*sin(2*pi*(t(idx)-360)/60);
+Modo(idx) = "Crucero final";
+
+%% 3. DATOS MEDIDOS, DEPURACION Y TRAZABILIDAD
+% Se agrega ruido y se introducen fallos controlados para practicar limpieza.
+rng(7);                                      % Repetibilidad
+I_medida = I_real + 1.5*randn(size(I_real));
+I_medida([76 226]) = NaN;                    % Datos faltantes
+I_medida(251) = 480;                         % Valor atipico positivo
+I_medida(331) = -450;                        % Valor atipico negativo
+
+n_faltantes = sum(isnan(I_medida));
+n_atipicos = sum(abs(I_medida) > I_lim);
+
+I_limpia = I_medida;
+I_limpia(abs(I_limpia) > I_lim) = NaN;       % Regla fisica de depuracion
+I_limpia = fillmissing(I_limpia,"linear");  % Interpolacion
+I_limpia = smoothdata(I_limpia,"movmean",5);% Suavizado corto
+
+% Para utilizar mediciones reales, reemplace la generacion anterior por:
+% Tdatos = readtable('mediciones_HV.csv');
+% t = Tdatos.Tiempo_s;
+% I_medida = Tdatos.Corriente_A;
+% Modo = string(Tdatos.Modo);
+% Luego conserve las reglas de depuracion y el resto del script.
+
+%% 4. MODELO ELECTRICO, ENERGETICO Y TERMICO
+% SOC por conteo de carga:
+% SOC(t) = SOC0 - integral(I dt)/(Q_Ah*3600)
+SOC = SOC0 - cumtrapz(t,I_limpia)/(Q_Ah*3600);
+SOC = min(max(SOC,0),1);
+
+% Modelo equivalente simple: Voc(SOC) y caida interna I*R
+Voc = Vmin_oc + (Vmax_oc - Vmin_oc).*SOC;
+Vterminal = Voc - Rint.*I_limpia;
+
+% Potencia en el bus y perdidas Joule
+Pbus_kW = Vterminal.*I_limpia/1000;
+Ploss_kW = (I_limpia.^2).*Rint/1000;
+Pquimica_kW = Pbus_kW + Ploss_kW;
+
+% Eficiencia de bateria segun el sentido de la energia
+eta_bateria = zeros(size(t));
+traccion = I_limpia >= 0;
+regen = I_limpia < 0;
+eta_bateria(traccion) = abs(Pbus_kW(traccion))./ ...
+    (abs(Pbus_kW(traccion)) + Ploss_kW(traccion) + eps);
+eta_bateria(regen) = (abs(Pbus_kW(regen)) - Ploss_kW(regen))./ ...
+    (abs(Pbus_kW(regen)) + eps);
+eta_bateria = min(max(eta_bateria,0),1);
+eta_global_pct = 100.*eta_bateria.*eta_inversor.*eta_motor;
+
+% Modelo termico concentrado:
+% Cterm*dT/dt = Ploss - h*(T-Tamb)
+Temperatura = zeros(size(t));
+Temperatura(1) = Tamb;
+for k = 2:numel(t)
+    dTdt = (Ploss_kW(k-1)*1000 - ...
+        h*(Temperatura(k-1)-Tamb))/Cterm;
+    Temperatura(k) = Temperatura(k-1) + dTdt*dt;
+end
+
+%% 5. METRICAS GLOBALES
+E_consumida_kWh = trapz(t,max(Pbus_kW,0))/3600;
+E_regen_bus_kWh = -trapz(t,min(Pbus_kW,0))/3600;
+E_perdida_kWh = trapz(t,Ploss_kW)/3600;
+E_quimica_descarga_kWh = trapz(t,max(Pquimica_kW,0))/3600;
+E_almacenada_regen_kWh = -trapz(t,min(Pquimica_kW,0))/3600;
+
+E_rueda_kWh = eta_inversor*eta_motor* ...
+    trapz(t,max(Pbus_kW,0))/3600;
+E_frenado_disp_kWh = trapz(t,abs(min(Pbus_kW,0))/ ...
+    (eta_inversor*eta_motor))/3600;
+
+eta_traccion_pct = 100*E_rueda_kWh/E_quimica_descarga_kWh;
+eta_regen_pct = 100*E_almacenada_regen_kWh/E_frenado_disp_kWh;
+tasa_recuperacion_pct = 100*E_almacenada_regen_kWh/E_consumida_kWh;
+
+Metricas = table(E_consumida_kWh,E_regen_bus_kWh, ...
+    E_almacenada_regen_kWh,E_perdida_kWh,eta_traccion_pct, ...
+    eta_regen_pct,tasa_recuperacion_pct,100*SOC(1),100*SOC(end), ...
+    max(Temperatura), ...
+    'VariableNames',{'Energia_consumida_kWh','Energia_regen_bus_kWh', ...
+    'Energia_almacenada_regen_kWh','Perdidas_kWh', ...
+    'Eficiencia_traccion_pct','Eficiencia_regen_pct', ...
+    'Recuperacion_sobre_consumo_pct','SOC_inicial_pct','SOC_final_pct', ...
+    'Temperatura_max_C'});
+
+disp('METRICAS GLOBALES');
+disp(Metricas);
+
+%% 6. RESUMEN POR CONDICION DE OPERACION
+modos = ["Auxiliares";"Crucero";"Aceleracion";"Plena carga"; ...
+    "Regeneracion";"Crucero final"];
+n = numel(modos);
+Duracion_s = zeros(n,1);
+I_media_A = zeros(n,1);
+I_pico_A = zeros(n,1);
+V_min_V = zeros(n,1);
+P_media_kW = zeros(n,1);
+Energia_kWh = zeros(n,1);
+Perdidas_Wh = zeros(n,1);
+SOC_inicial_pct = zeros(n,1);
+SOC_final_pct = zeros(n,1);
+T_max_C = zeros(n,1);
+Eta_media_pct = zeros(n,1);
+
+for j = 1:n
+    z = Modo == modos(j);
+    Duracion_s(j) = sum(z)*dt;
+    % El ultimo dato del archivo no inicia un nuevo intervalo de tiempo.
+    if find(z,1,'last') == numel(t)
+        Duracion_s(j) = Duracion_s(j) - dt;
+    end
+    I_media_A(j) = mean(I_limpia(z));
+    I_pico_A(j) = max(abs(I_limpia(z)));
+    V_min_V(j) = min(Vterminal(z));
+    P_media_kW(j) = mean(Pbus_kW(z));
+    Energia_kWh(j) = trapz(t(z),Pbus_kW(z))/3600;
+    Perdidas_Wh(j) = 1000*trapz(t(z),Ploss_kW(z))/3600;
+    primero = find(z,1,'first');
+    ultimo = find(z,1,'last');
+    SOC_inicial_pct(j) = 100*SOC(primero);
+    SOC_final_pct(j) = 100*SOC(ultimo);
+    T_max_C(j) = max(Temperatura(z));
+    Eta_media_pct(j) = mean(eta_global_pct(z));
+end
+
+Resumen = table(modos,Duracion_s,I_media_A,I_pico_A,V_min_V, ...
+    P_media_kW,Energia_kWh,Perdidas_Wh,SOC_inicial_pct, ...
+    SOC_final_pct,T_max_C,Eta_media_pct, ...
+    'VariableNames',{'Modo','Duracion_s','I_media_A','I_pico_A', ...
+    'V_min_V','P_media_kW','Energia_kWh','Perdidas_Wh', ...
+    'SOC_inicial_pct','SOC_final_pct','T_max_C','Eta_media_pct'});
+
+disp('RESUMEN POR MODO');
+disp(Resumen);
+
+%% 7. VALIDACION DE RESTRICCIONES Y ECUACIONES
+Criterio = ["Corriente maxima";"Tension minima";"Tension maxima"; ...
+    "Temperatura maxima";"SOC minimo"];
+Valor = [max(abs(I_limpia));min(Vterminal);max(Vterminal); ...
+    max(Temperatura);100*min(SOC)];
+Limite = [I_lim;V_lim_inf;V_lim_sup;T_lim;100*SOC_lim];
+Condicion = ["<=";">=";"<=";"<=";">="];
+Cumple = [Valor(1)<=Limite(1);Valor(2)>=Limite(2); ...
+    Valor(3)<=Limite(3);Valor(4)<=Limite(4);Valor(5)>=Limite(5)];
+
+Validacion = table(Criterio,Valor,Condicion,Limite,Cumple);
+disp('VALIDACION DE LIMITES');
+disp(Validacion);
+
+error_potencia_W = max(abs(Pbus_kW*1000 - Vterminal.*I_limpia));
+fprintf('Datos faltantes detectados: %d\n',n_faltantes);
+fprintf('Valores atipicos detectados: %d\n',n_atipicos);
+fprintf('Error maximo de P = V*I: %.3e W\n',error_potencia_W);
+
+% Punto verificable para calculo manual: plena carga, t = 270 s
+k270 = find(t == 270,1);
+fprintf('\nPUNTO DE COMPROBACION EN t = 270 s\n');
+fprintf('I = %.2f A | V = %.2f V | P = %.2f kW | Perdida = %.2f kW\n', ...
+    I_limpia(k270),Vterminal(k270),Pbus_kW(k270),Ploss_kW(k270));
+
+%% 8. ANALISIS DE SENSIBILIDAD PARA TOMAR DECISIONES
+% Alternativa A: reducir la resistencia equivalente de 0.08 a 0.06 ohm.
+% Alternativa B: aumentar el enfriamiento de 75 a 120 W/degC.
+R_mejorada = 0.06;
+h_mejorado = 120;
+
+Ploss_R_kW = (I_limpia.^2).*R_mejorada/1000;
+Eperdida_R_kWh = trapz(t,Ploss_R_kW)/3600;
+
+T_R = zeros(size(t));
+T_R(1) = Tamb;
+T_cooling = zeros(size(t));
+T_cooling(1) = Tamb;
+for k = 2:numel(t)
+    dT_R = (Ploss_R_kW(k-1)*1000 - h*(T_R(k-1)-Tamb))/Cterm;
+    T_R(k) = T_R(k-1) + dT_R*dt;
+
+    dT_cooling = (Ploss_kW(k-1)*1000 - ...
+        h_mejorado*(T_cooling(k-1)-Tamb))/Cterm;
+    T_cooling(k) = T_cooling(k-1) + dT_cooling*dt;
+end
+
+Caso = ["Base";"Menor resistencia";"Mayor refrigeracion"];
+R_ohm = [Rint;R_mejorada;Rint];
+h_W_C = [h;h;h_mejorado];
+Perdidas_kWh = [E_perdida_kWh;Eperdida_R_kWh;E_perdida_kWh];
+Temperatura_max_C = [max(Temperatura);max(T_R);max(T_cooling)];
+Comparacion = table(Caso,R_ohm,h_W_C,Perdidas_kWh,Temperatura_max_C);
+
+disp('COMPARACION PARA LA TOMA DE DECISIONES');
+disp(Comparacion);
+fprintf('Reducir R disminuye las perdidas en %.1f %% en este ciclo.\n', ...
+    100*(1-Eperdida_R_kWh/E_perdida_kWh));
+
+%% 9. GRAFICAS OBLIGATORIAS
+fig1 = figure('Color','w','Name','Analisis del sistema HV');
+tiledlayout(3,2,'TileSpacing','compact');
+
+nexttile;
+plot(t,I_medida,'Color',[0.75 0.75 0.75]); hold on;
+plot(t,I_limpia,'b','LineWidth',1.2);
+yline(I_lim,'r--'); yline(-I_lim,'r--');
+xlabel('Tiempo [s]'); ylabel('Corriente [A]'); grid on;
+legend('Medida','Limpia','Limite','Location','best');
+title('Adquisicion y depuracion');
+
+nexttile;
+plot(t,Vterminal,'LineWidth',1.2); hold on;
+yline(V_lim_inf,'r--'); yline(V_lim_sup,'r--');
+xlabel('Tiempo [s]'); ylabel('Tension [V]'); grid on;
+title('Tension terminal');
+
+nexttile;
+plot(t,Pbus_kW,'LineWidth',1.2); hold on;
+plot(t,Ploss_kW,'r','LineWidth',1.0); yline(0,'k:');
+xlabel('Tiempo [s]'); ylabel('Potencia [kW]'); grid on;
+legend('P bus (+ traccion, - regen)','Perdidas','Location','best');
+title('Potencia y perdidas');
+
+nexttile;
+plot(t,100*SOC,'LineWidth',1.2); hold on;
+yline(100*SOC_lim,'r--');
+xlabel('Tiempo [s]'); ylabel('SOC [%]'); grid on;
+title('Estado de carga');
+
+nexttile;
+plot(t,Temperatura,'LineWidth',1.2); hold on;
+yline(T_lim,'r--');
+xlabel('Tiempo [s]'); ylabel('Temperatura [degC]'); grid on;
+title('Respuesta termica');
+
+nexttile;
+plot(t,eta_global_pct,'LineWidth',1.2);
+xlabel('Tiempo [s]'); ylabel('Eficiencia [%]'); grid on;
+ylim([0 100]); title('Eficiencia estimada de la cadena');
+
+sgtitle('Sistema de alta tension: ciclo simulado');
+
+fig2 = figure('Color','w','Name','Energia por modo');
+bar(Energia_kWh,'FaceColor',[0.15 0.45 0.75]);
+xticks(1:n); xticklabels(modos); xtickangle(25);
+yline(0,'k-'); grid on;
+ylabel('Energia con signo [kWh]');
+title('Consumo (+) y recuperacion regenerativa (-)');
+
+%% 10. EXPORTACION DE EVIDENCIAS
+carpeta = 'resultados_HV';
+if ~exist(carpeta,'dir')
+    mkdir(carpeta);
+end
+
+Datos = table(t,Modo,I_medida,I_limpia,Voc,Vterminal,Pbus_kW, ...
+    Ploss_kW,100*SOC,Temperatura,eta_global_pct, ...
+    'VariableNames',{'Tiempo_s','Modo','I_medida_A','I_limpia_A', ...
+    'Voc_V','Vterminal_V','Pbus_kW','Ploss_kW','SOC_pct', ...
+    'Temperatura_C','Eficiencia_global_pct'});
+
+writetable(Datos,fullfile(carpeta,'datos_procesados_HV.csv'));
+writetable(Resumen,fullfile(carpeta,'resumen_por_modo.csv'));
+writetable(Metricas,fullfile(carpeta,'metricas_globales.csv'));
+writetable(Validacion,fullfile(carpeta,'validacion_limites.csv'));
+writetable(Comparacion,fullfile(carpeta,'comparacion_decisiones.csv'));
+exportgraphics(fig1,fullfile(carpeta,'graficas_sistema_HV.png'), ...
+    'Resolution',200);
+exportgraphics(fig2,fullfile(carpeta,'energia_por_modo.png'), ...
+    'Resolution',200);
+
+fprintf('\nArchivos guardados en la carpeta: %s\n',carpeta);
